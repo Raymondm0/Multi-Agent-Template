@@ -1,9 +1,10 @@
 from typing import *
 import os
+import asyncio
 
-from pydantic_ai import Agent, RunContext, ModelMessage, ModelRequest, ModelResponse, UserPromptPart, TextPart
-from pydantic_ai.models.openai import OpenAIChatModel
-from pydantic_ai.providers.deepseek import DeepSeekProvider
+from langchain_openai import ChatOpenAI
+from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, BaseMessage, ToolMessage
+from langchain_core.tools import StructuredTool
 from dotenv import load_dotenv
 
 from Assistant import AssistantAgent
@@ -12,9 +13,10 @@ from AgentStructures import Message, Orchestrator, HistorySum
 load_dotenv()
 api_key = os.getenv("DEEPSEEK_API_KEY")
 
-model = OpenAIChatModel(
-    "deepseek-reasoner",
-    provider=DeepSeekProvider(api_key=api_key),
+model = ChatOpenAI(
+    model="deepseek-v4-pro",
+    api_key=api_key,
+    base_url="https://api.deepseek.com/v1",
 )
 
 class LeaderAgent(Orchestrator, HistorySum):
@@ -22,26 +24,93 @@ class LeaderAgent(Orchestrator, HistorySum):
     def __init__(self):
         super().__init__()
         self.name = "Leader"
-        self.agent = Agent(
-            model,
-            system_prompt=(
-                ""
-            ),
-            # tools=[self.send_message, self.get_register_names],
-            history_processors=[self.summarize_conversation]
-        )
-        self.sum_agent = Agent(
-            model,
-            system_prompt=(
-                "You're a secretary. "
-                "Your work is to summarize the history conversation with the user. "
-            ),
+
+        self.sum_agent = ChatOpenAI(
+            model="deepseek-v4-pro",
+            api_key=api_key,
+            base_url="https://api.deepseek.com/v1",
         )
 
-        self.user_history: list[ModelMessage] = []
+        self.user_history: list[BaseMessage] = []
         self.tokens_last_run = 0
         self.total_tokens = 0
         self.message = Message()
+
+        # Build LangChain tools from Leader methods
+        self._tools: list[StructuredTool] = []
+        self._tool_map: dict[str, Callable] = {}
+
+        # --- Tool: get_register_names ---
+        get_names_tool = StructuredTool.from_function(
+            func=self.get_register_names,
+            name="get_register_names",
+            description=(
+                "Get the names of all registered assistant agents you can delegate work to. "
+                "Returns a list of assistant name strings. If empty, no assistants are registered yet."
+            ),
+        )
+        self._tools.append(get_names_tool)
+        self._tool_map["get_register_names"] = self.get_register_names
+
+        # --- Tool: send_message ---
+        send_msg_tool = StructuredTool.from_function(
+            coroutine=self._send_message_tool,
+            name="send_message",
+            description=(
+                "Send a request to an assistant agent and get their reply. "
+                "Use this when you need help from a specialist assistant. "
+                "Args: assistant (str) — the name of the assistant to ask for help; "
+                "message (str) — what you want to ask them to do."
+            ),
+        )
+        self._tools.append(send_msg_tool)
+        self._tool_map["send_message"] = self._send_message_tool
+
+        # Bind tools to the main agent model
+        self.agent = model.bind_tools(self._tools)
+
+    async def _send_message_tool(self, assistant: str, message: str) -> str:
+        """Async wrapper for send_message that matches the tool signature expected by the model."""
+        return await self.send_message(assistant, message)
+
+    async def _invoke_with_tools(self, messages: list) -> AIMessage:
+        """Invoke the model with a tool-calling loop.
+
+        Calls the model, executes any tool calls it requests, feeds results back,
+        and repeats until the model produces a final text response.
+        """
+        response = await self.agent.ainvoke(messages)
+
+        while isinstance(response, AIMessage) and response.tool_calls:
+            tool_results: list[ToolMessage] = []
+            for tool_call in response.tool_calls:
+                tool_name = tool_call["name"]
+                tool_args = tool_call.get("args", {})
+
+                if tool_name in self._tool_map:
+                    try:
+                        result = self._tool_map[tool_name](**tool_args)
+                        if asyncio.iscoroutine(result):
+                            result = await result
+                        tool_results.append(ToolMessage(
+                            content=str(result),
+                            tool_call_id=tool_call["id"],
+                        ))
+                    except Exception as e:
+                        tool_results.append(ToolMessage(
+                            content=f"Error executing {tool_name}: {str(e)}",
+                            tool_call_id=tool_call["id"],
+                        ))
+                else:
+                    tool_results.append(ToolMessage(
+                        content=f"Tool '{tool_name}' not found. Available: {list(self._tool_map.keys())}",
+                        tool_call_id=tool_call["id"],
+                    ))
+
+            messages = messages + [response] + tool_results
+            response = await self.agent.ainvoke(messages)
+
+        return response
 
     def register(self, agent: AssistantAgent) -> None:
         """
@@ -64,39 +133,53 @@ class LeaderAgent(Orchestrator, HistorySum):
             names.append(name)
         return names
 
-    async def summarize_conversation(self, messages: list[ModelMessage]) -> list[ModelMessage]:
-        # if self.tokens_last_run > 150 or self.total_tokens > 1000:
+    async def summarize_conversation(self, messages: list[BaseMessage]) -> list[BaseMessage]:
         if len(self.user_history) > 6:
             print("summarizing history...")
-            summary = await self.sum_agent.run(
-                user_prompt="Now we have had a dialog, "
-                            "please give me a short summary of the most important part of all your history answers. "
-                            "This answer may not be shown to user, only for log",
-                message_history=self.user_history[:-1]
-            )
-            processed_history = [summary.all_messages()[-2], summary.all_messages()[-1], messages[-1]]
+            summary_messages = [
+                SystemMessage(content=(
+                    "You're a secretary. "
+                    "Your work is to summarize the history conversation with the user."
+                )),
+            ] + self.user_history[:-1] + [
+                HumanMessage(content=(
+                    "Now we have had a dialog, "
+                    "please give me a short summary of the most important part of all your history answers. "
+                    "This answer may not be shown to user, only for log"
+                ))
+            ]
+            summary_response = await self.sum_agent.ainvoke(summary_messages)
+            processed_history = [
+                HumanMessage(content=f"[Conversation summary so far]: {summary_response.content}"),
+                messages[-1],
+            ]
             self.tokens_last_run = 0
-
             return processed_history
         return messages
 
     async def run_leader(self, user_input: str) -> str:
         """Answer the questions or reply requests from user. Call this function to activate the Leader agent"""
         print("leader running...")
-        result = await self.agent.run(
-            user_prompt=user_input,
-            message_history=self.user_history
-        )
-        self.user_history = result.all_messages()
-        self.tokens_last_run = result.usage().total_tokens
-        self.total_tokens += result.usage().total_tokens
+
+        # Apply history summarization before building the full message list
+        processed_history = await self.summarize_conversation(self.user_history)
+
+        # Build messages with processed history + new user input
+        messages = processed_history + [HumanMessage(content=user_input)]
+
+        result = await self._invoke_with_tools(messages)
+
+        self.user_history = messages + [result]
+        self.tokens_last_run = result.response_metadata.get("token_usage", {}).get("total_tokens", 0)
+        input_tokens = result.response_metadata.get("token_usage", {}).get("prompt_tokens", 0)
+        self.total_tokens += self.tokens_last_run
         print(
             f"tokens this run: {self.tokens_last_run}, "
-            f"input tokens: {result.usage().input_tokens}, "
+            f"input tokens: {input_tokens}, "
             f"total tokens:{self.total_tokens}"
         )
 
-        return result.output
+        return result.content
 
     async def route(self, message: Message) -> Message:
         """
@@ -105,7 +188,7 @@ class LeaderAgent(Orchestrator, HistorySum):
         :return: Message object returned from receiver
         """
         try:
-            if self.message.receiver in self.registered_agents.keys():
+            if message.receiver in self.registered_agents.keys():
                 target_assistant = self.registered_agents[message.receiver]
                 response = await target_assistant.on_message(message)
                 if response.receiver == self.name:

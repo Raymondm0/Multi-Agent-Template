@@ -1,18 +1,17 @@
-import dataclasses
 from typing import *
 import os
 
-from pydantic_ai import Agent, ModelMessage, RunContext
-from pydantic_ai.models.openai import OpenAIChatModel
-from pydantic_ai.providers.deepseek import DeepSeekProvider
+from langchain_openai import ChatOpenAI
+from langchain_core.messages import BaseMessage
 from dotenv import load_dotenv
 
 load_dotenv()
 api_key = os.getenv("DEEPSEEK_API_KEY")
 
-model = OpenAIChatModel(
-    "deepseek-reasoner",
-    provider=DeepSeekProvider(api_key=api_key),
+model = ChatOpenAI(
+    model="deepseek-reasoner",
+    api_key=api_key,
+    base_url="https://api.deepseek.com/v1",
 )
 
 class Message:
@@ -42,7 +41,7 @@ class Orchestrator():
 
 class HistorySum:
     def __init__(self):
-        self.sum_agent = Agent()
+        self.sum_agent = model
 
-    async def summarize_conversation(self, messages: list[ModelMessage]) -> list[ModelMessage]:
+    async def summarize_conversation(self, messages: list[BaseMessage]) -> list[BaseMessage]:
         pass
